@@ -1,7 +1,8 @@
-use crate::auth::{AUTH_SIGNATURE, AUTH_TOKEN, AuthKey};
+use crate::auth::{AUTH_RSA_PUBLIC_KEY, AUTH_SIGNATURE, AUTH_TOKEN, AuthKey};
 use crate::message::{AUTH, CNXN, Message};
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 /// Protocol version we announce. `0x01000001` is the version from which
 /// devices ignore the payload checksum.
@@ -105,6 +106,55 @@ impl Connection {
             other => Err(unexpected(other)),
         }
     }
+
+    /// Send our public key as `AUTH RSAPUBLICKEY` and wait for the user to
+    /// approve it on the device.
+    ///
+    /// The device shows an "Allow USB debugging?" dialog containing `comment`
+    /// and the key fingerprint. If the user taps Allow, the device answers
+    /// `CNXN` and we are online (and, with "Always allow", the key is stored
+    /// in `/data/misc/adb/adb_keys`, so the next connection only needs
+    /// [`Connection::send_signature`]).
+    ///
+    /// The wait is bounded by `approval_timeout` because a human is involved
+    /// and the device sends nothing if they ignore the dialog.
+    ///
+    /// # Errors
+    /// * [`io::ErrorKind::TimedOut`] if nothing arrives within `approval_timeout`.
+    /// * [`io::ErrorKind::UnexpectedEof`] if the device closes the connection
+    ///   (some versions do this when the user taps Deny).
+    /// * [`io::ErrorKind::InvalidData`] if the reply is not `CNXN`.
+    pub fn send_public_key(
+        &mut self,
+        key: &AuthKey,
+        comment: &str,
+        approval_timeout: Duration,
+    ) -> io::Result<DeviceInfo> {
+        let payload = key.public_key_payload(comment)?;
+        Message::new(AUTH, AUTH_RSA_PUBLIC_KEY, 0, payload).write_to(&mut self.stream)?;
+
+        self.stream.set_read_timeout(Some(approval_timeout))?;
+        let reply = Message::read_from(&mut self.stream, HANDSHAKE_MAX_PAYLOAD);
+        self.stream.set_read_timeout(None)?;
+
+        match reply {
+            Ok(m) if m.command == CNXN => Ok(parse_cnxn(&m)),
+            Ok(m) => Err(unexpected(m.command)),
+            // The OS reports an expired read timeout as WouldBlock or TimedOut.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the key was not approved on the device in time",
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Check that an `AUTH` message from the device is a token (`arg0` = 1) and
@@ -189,6 +239,47 @@ mod tests {
                 .is_ok()
             {
                 after.write_to(&mut s).unwrap();
+            }
+        });
+        addr
+    }
+
+    /// Spawn a fake `adbd` that does the whole first-time flow: token,
+    /// signature (unknown key), second token, then the public key. If the
+    /// key payload is well formed it answers `CNXN` after `approve_delay`;
+    /// with `approve_delay = None` it never answers (a user ignoring the dialog).
+    fn fake_adbd_first_time(approve_delay: Option<Duration>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            Message::read_from(&mut s, 4096).unwrap(); // our CNXN
+            Message::new(AUTH, AUTH_TOKEN, 0, vec![1u8; 20])
+                .write_to(&mut s)
+                .unwrap();
+            Message::read_from(&mut s, 4096).unwrap(); // signature (unknown key)
+            Message::new(AUTH, AUTH_TOKEN, 0, vec![2u8; 20])
+                .write_to(&mut s)
+                .unwrap();
+
+            let key = Message::read_from(&mut s, 4096).unwrap();
+            assert_eq!((key.command, key.arg0), (AUTH, AUTH_RSA_PUBLIC_KEY));
+            assert_eq!(*key.data.last().unwrap(), 0, "payload must end with NUL");
+            assert!(key.data.ends_with(b" me@host\0"));
+
+            match approve_delay {
+                Some(d) => {
+                    thread::sleep(d);
+                    Message::new(
+                        CNXN,
+                        VERSION,
+                        MAX_PAYLOAD,
+                        b"device::ro.product.model=X\0".to_vec(),
+                    )
+                    .write_to(&mut s)
+                    .unwrap();
+                }
+                None => thread::sleep(Duration::from_secs(2)), // keep the socket open, say nothing
             }
         });
         addr
@@ -287,5 +378,42 @@ mod tests {
             SignatureReply::KeyNotTrusted { token } => assert_eq!(token, vec![5u8; 20]),
             other => panic!("expected KeyNotTrusted, got {other:?}"),
         }
+    }
+
+    /// Full first-time flow: unknown key, then the user approves the public key.
+    #[test]
+    fn user_approves_public_key() {
+        let key = AuthKey::from_private(PrivateKey::new(&mut SysRng, 2048).unwrap());
+        let addr = fake_adbd_first_time(Some(Duration::from_millis(100)));
+
+        let (mut conn, first) = Connection::connect(addr).unwrap();
+        let FirstReply::AuthRequired { token } = first else {
+            panic!("expected AuthRequired")
+        };
+        let SignatureReply::KeyNotTrusted { .. } = conn.send_signature(&key, &token).unwrap()
+        else {
+            panic!("expected KeyNotTrusted")
+        };
+        let info = conn
+            .send_public_key(&key, "me@host", Duration::from_secs(5))
+            .unwrap();
+        assert!(info.banner.contains("ro.product.model=X"));
+    }
+
+    /// If the user never answers the dialog, we give up with `TimedOut`.
+    #[test]
+    fn ignored_dialog_times_out() {
+        let key = AuthKey::from_private(PrivateKey::new(&mut SysRng, 2048).unwrap());
+        let addr = fake_adbd_first_time(None);
+
+        let (mut conn, first) = Connection::connect(addr).unwrap();
+        let FirstReply::AuthRequired { token } = first else {
+            panic!("expected AuthRequired")
+        };
+        conn.send_signature(&key, &token).unwrap();
+        let err = conn
+            .send_public_key(&key, "me@host", Duration::from_millis(300))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

@@ -1,5 +1,8 @@
 //! A small ADB client that talks directly to `adbd` over TCP.
 
+/// Encoding the public key in Android's format.
+pub mod android_key;
+
 /// The host's RSA key and token signing.
 pub mod auth;
 

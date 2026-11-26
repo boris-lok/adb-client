@@ -4,6 +4,7 @@
 //! The private key never leaves this machine. The device only ever sees the
 //! signature (and, in the next step, the matching public key).
 
+use crate::android_key::encode_public_key;
 use rand::rngs::SysRng;
 use rsa::PrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
@@ -95,10 +96,38 @@ impl AuthKey {
             .map_err(invalid)
     }
 
+    /// The `AUTH RSAPUBLICKEY` payload for this key: the public half in
+    /// Android's format, followed by ` comment\0`.
+    ///
+    /// `comment` (usually `user@host`, see [`default_comment`]) is what the
+    /// user sees in the "Allow USB debugging?" dialog.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] if the key is not 2048 bits.
+    pub fn public_key_payload(&self, comment: &str) -> io::Result<Vec<u8>> {
+        encode_public_key(&self.private.to_public_key(), comment)
+    }
+
     /// The underlying private key
     pub fn private(&self) -> &PrivateKey {
         &self.private
     }
+}
+
+/// A `user@host` label for the key, taken from the environment
+/// (`USER`/`USERNAME` and `HOSTNAME`/`COMPUTERNAME`), with fallbacks.
+pub fn default_comment() -> String {
+    let get = |names: [&str; 2], fallback: &str| {
+        names
+            .iter()
+            .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    format!(
+        "{}@{}",
+        get(["USER", "USERNAME"], "user"),
+        get(["HOSTNAME", "COMPUTERNAME"], "host")
+    )
 }
 
 /// Map any crypto error into an `InvalidData` I/O error.
