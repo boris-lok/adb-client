@@ -11,3 +11,6 @@ pub mod connection;
 
 /// The ADB wire message and its framing.
 pub mod message;
+
+/// Stream to services such as `sync` and `shell`.
+pub mod stream;

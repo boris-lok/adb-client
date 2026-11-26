@@ -43,7 +43,7 @@ pub enum SignatureReply {
 }
 
 /// What the device told us about itself in its `CNXN` banner.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub struct DeviceInfo {
     /// Protocol version the device speaks.
     pub version: u32,
@@ -59,7 +59,13 @@ pub struct DeviceInfo {
 /// authenticated yet.
 #[derive(Debug)]
 pub struct Connection {
-    stream: TcpStream,
+    pub(crate) stream: TcpStream,
+
+    /// `Some` once the device has answered with `CNXN`.
+    pub device: Option<DeviceInfo>,
+
+    /// Next local stream id to hand out. Id 0 is reserved ("unknown").
+    next_stream_id: u32,
 }
 
 impl Connection {
@@ -83,14 +89,19 @@ impl Connection {
         Message::new(CNXN, VERSION, MAX_PAYLOAD, HOST_BANNER.to_vec()).write_to(&mut stream)?;
 
         let reply = Message::read_from(&mut stream, HANDSHAKE_MAX_PAYLOAD)?;
+        let mut conn = Self {
+            stream,
+            device: None,
+            next_stream_id: 1,
+        };
         let first = match reply.command {
             AUTH => FirstReply::AuthRequired {
                 token: expect_token(reply)?,
             },
-            CNXN => FirstReply::Online(parse_cnxn(&reply)),
+            CNXN => FirstReply::Online(conn.go_online(&reply)),
             other => return Err(unexpected(other)),
         };
-        Ok((Self { stream }, first))
+        Ok((conn, first))
     }
 
     pub fn send_signature(&mut self, key: &AuthKey, token: &[u8]) -> io::Result<SignatureReply> {
@@ -99,7 +110,7 @@ impl Connection {
 
         let reply = Message::read_from(&mut self.stream, HANDSHAKE_MAX_PAYLOAD)?;
         match reply.command {
-            CNXN => Ok(SignatureReply::Online(parse_cnxn(&reply))),
+            CNXN => Ok(SignatureReply::Online(self.go_online(&reply))),
             AUTH => Ok(SignatureReply::KeyNotTrusted {
                 token: expect_token(reply)?,
             }),
@@ -138,7 +149,7 @@ impl Connection {
         self.stream.set_read_timeout(None)?;
 
         match reply {
-            Ok(m) if m.command == CNXN => Ok(parse_cnxn(&m)),
+            Ok(m) if m.command == CNXN => Ok(self.go_online(&m)),
             Ok(m) => Err(unexpected(m.command)),
             // The OS reports an expired read timeout as WouldBlock or TimedOut.
             Err(e)
@@ -155,6 +166,41 @@ impl Connection {
             Err(e) => Err(e),
         }
     }
+
+    /// The device's banner and limits, once online; `None` before.
+    pub fn device(&self) -> Option<&DeviceInfo> {
+        self.device.as_ref()
+    }
+
+    /// Hand out a fresh local stream id (never 0, never reused in practice).
+    pub(crate) fn allocate_stream_id(&mut self) -> u32 {
+        let id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.checked_add(1).unwrap_or(1);
+        id
+    }
+
+    /// Read one message from the device, accepting payloads up to
+    /// [`MAX_PAYLOAD`], the limit we announced in our `CNXN`.
+    pub(crate) fn read_message(&mut self) -> io::Result<Message> {
+        Message::read_from(&mut self.stream, MAX_PAYLOAD)
+    }
+
+    /// Fail with `NotConnected` unless the handshake has finished.
+    pub(crate) fn require_online(&self) -> io::Result<&DeviceInfo> {
+        self.device.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "not online yet: finish the AUTH handshake first",
+            )
+        })
+    }
+
+    /// Record the device's `CNXN` and return its parsed info.
+    fn go_online(&mut self, cnxn: &Message) -> DeviceInfo {
+        let info = parse_cnxn(cnxn);
+        self.device = Some(info.clone());
+        info
+    }
 }
 
 /// Check that an `AUTH` message from the device is a token (`arg0` = 1) and
@@ -170,7 +216,7 @@ fn expect_token(m: Message) -> io::Result<Vec<u8>> {
 }
 
 /// Build the error for a command we did not expect at this point.
-fn unexpected(command: u32) -> io::Error {
+pub(crate) fn unexpected(command: u32) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("unexpected reply {command:#x}"),
