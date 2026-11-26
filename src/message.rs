@@ -125,14 +125,18 @@ impl Message {
         let mut h = [0u8; HEADER_LEN];
         r.read_exact(&mut h)?;
         let field = |i: usize| u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap());
-        let (command, arg0, arg1, len, _checksum, magic) = (field(0), field(1), field(2), field(3), field(4), field(5));
+        let (command, arg0, arg1, len, _checksum, magic) =
+            (field(0), field(1), field(2), field(3), field(4), field(5));
 
         if magic != command ^ 0xFFFF_FFFF {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
         }
 
         if len > max_payload {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "payload too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "payload too large",
+            ));
         }
         let mut data = vec![0u8; len as usize];
         r.read_exact(&mut data)?;

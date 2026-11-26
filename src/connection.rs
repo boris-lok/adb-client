@@ -1,3 +1,4 @@
+use crate::auth::{AUTH_SIGNATURE, AUTH_TOKEN, AuthKey};
 use crate::message::{AUTH, CNXN, Message};
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -22,11 +23,22 @@ const HOST_BANNER: &[u8] = b"host::features=shell_v2,cmd,stat_v2,ls_v2\0";
 #[derive(Debug)]
 pub enum FirstReply {
     /// The device wants us to authenticate. `token` is the 20-byte challenge
-    /// that must be signed (next step).
+    /// that must be signed with [`Connection::send_signature`].
     AuthRequired { token: Vec<u8> },
 
     /// Authentication is off (for example an emulator); we are already online.
     Online(DeviceInfo),
+}
+
+/// The device's answer to our `AUTH SIGNATURE`.
+#[derive(Debug)]
+pub enum SignatureReply {
+    /// The device recognised our key. We are online.
+    Online(DeviceInfo),
+
+    /// The device does not know our key and sent a fresh `token`. We must
+    /// send our public key (next step) so the user can approve it.
+    KeyNotTrusted { token: Vec<u8> },
 }
 
 /// What the device told us about itself in its `CNXN` banner.
@@ -71,17 +83,48 @@ impl Connection {
 
         let reply = Message::read_from(&mut stream, HANDSHAKE_MAX_PAYLOAD)?;
         let first = match reply.command {
-            AUTH => FirstReply::AuthRequired { token: reply.data },
+            AUTH => FirstReply::AuthRequired {
+                token: expect_token(reply)?,
+            },
             CNXN => FirstReply::Online(parse_cnxn(&reply)),
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected first reply {other:#x}"),
-                ));
-            }
+            other => return Err(unexpected(other)),
         };
         Ok((Self { stream }, first))
     }
+
+    pub fn send_signature(&mut self, key: &AuthKey, token: &[u8]) -> io::Result<SignatureReply> {
+        let signature = key.sign_token(token)?;
+        Message::new(AUTH, AUTH_SIGNATURE, 0, signature).write_to(&mut self.stream)?;
+
+        let reply = Message::read_from(&mut self.stream, HANDSHAKE_MAX_PAYLOAD)?;
+        match reply.command {
+            CNXN => Ok(SignatureReply::Online(parse_cnxn(&reply))),
+            AUTH => Ok(SignatureReply::KeyNotTrusted {
+                token: expect_token(reply)?,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+}
+
+/// Check that an `AUTH` message from the device is a token (`arg0` = 1) and
+/// return its payload.
+fn expect_token(m: Message) -> io::Result<Vec<u8>> {
+    if m.arg0 != AUTH_TOKEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected AUTH type {}", m.arg0),
+        ));
+    }
+    Ok(m.data)
+}
+
+/// Build the error for a command we did not expect at this point.
+fn unexpected(command: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("unexpected reply {command:#x}"),
+    )
 }
 
 /// Read the device's `CNXN`: `arg0` = version, `arg1` = its max payload,
@@ -100,6 +143,10 @@ fn parse_cnxn(m: &Message) -> DeviceInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::CLSE;
+    use rand::rngs::SysRng;
+    use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
+    use sha1::Sha1;
     use std::net::TcpListener;
     use std::thread;
 
@@ -118,11 +165,40 @@ mod tests {
         addr
     }
 
+    /// Spawn a fake `adbd` that challenges with `token`, verifies the
+    /// signature against `public`, then answers `after` if it is valid
+    /// (or closes the connection if not).
+    fn fake_adbd_with_auth(
+        token: Vec<u8>,
+        public: PublicKey,
+        after: Message,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            Message::read_from(&mut s, 4096).unwrap(); // our CNXN
+            Message::new(AUTH, AUTH_TOKEN, 0, token.clone())
+                .write_to(&mut s)
+                .unwrap();
+
+            let sig = Message::read_from(&mut s, 4096).unwrap();
+            assert_eq!((sig.command, sig.arg0), (AUTH, AUTH_SIGNATURE));
+            if public
+                .verify(Pkcs1v15Sign::new::<Sha1>(), &token, &sig.data)
+                .is_ok()
+            {
+                after.write_to(&mut s).unwrap();
+            }
+        });
+        addr
+    }
+
     /// An `AUTH` challenge from the device is returned with its 20-byte token.
     #[test]
     fn device_requests_auth() {
         let token = vec![7u8; 20];
-        let addr = fake_adbd(Message::new(AUTH, 1, 0, token.clone()));
+        let addr = fake_adbd(Message::new(AUTH, AUTH_TOKEN, 0, token.clone()));
         let (_conn, first) = Connection::connect(addr).unwrap();
         match first {
             FirstReply::AuthRequired { token: t } => assert_eq!(t, token),
@@ -149,7 +225,67 @@ mod tests {
     /// Any reply other than `AUTH` or `CNXN` is a protocol error.
     #[test]
     fn unexpected_reply_is_an_error() {
-        let addr = fake_adbd(Message::new(crate::message::CLSE, 0, 0, vec![]));
+        let addr = fake_adbd(Message::new(CLSE, 0, 0, vec![]));
         assert!(Connection::connect(addr).is_err());
+    }
+
+    /// A trusted key: the device verifies our signature and answers `CNXN`.
+    #[test]
+    fn trusted_key_goes_online() {
+        let private = PrivateKey::new(&mut SysRng, 1024).unwrap();
+        let public = PublicKey::from(&private);
+        let key = AuthKey::from_private(private);
+        let token = vec![3u8; 20];
+        let cnxn = Message::new(
+            CNXN,
+            VERSION,
+            MAX_PAYLOAD,
+            b"device::ro.product.model=X\0".to_vec(),
+        );
+
+        let addr = fake_adbd_with_auth(token.clone(), public, cnxn);
+        let (mut conn, first) = Connection::connect(addr).unwrap();
+        let FirstReply::AuthRequired { token } = first else {
+            panic!("expected AuthRequired")
+        };
+        match conn.send_signature(&key, &token).unwrap() {
+            SignatureReply::Online(info) => assert!(info.banner.contains("ro.product.model=X")),
+            other => panic!("expected Online, got {other:?}"),
+        }
+    }
+
+    /// An unknown key: the device answers with a new token instead of `CNXN`.
+    #[test]
+    fn unknown_key_gets_new_token() {
+        let key = AuthKey::from_private(PrivateKey::new(&mut SysRng, 1024).unwrap());
+        // The fake device only trusts a different key, so our signature must
+        // fail verification there and it answers with a second token.
+        let other_public = PublicKey::from(&PrivateKey::new(&mut SysRng, 1024).unwrap());
+        let second = Message::new(AUTH, AUTH_TOKEN, 0, vec![5u8; 20]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            Message::read_from(&mut s, 4096).unwrap();
+            Message::new(AUTH, AUTH_TOKEN, 0, vec![3u8; 20])
+                .write_to(&mut s)
+                .unwrap();
+            let sig = Message::read_from(&mut s, 4096).unwrap();
+            let ok = other_public
+                .verify(Pkcs1v15Sign::new::<Sha1>(), &[3u8; 20], &sig.data)
+                .is_ok();
+            assert!(!ok, "signature must not verify under the other key");
+            second.write_to(&mut s).unwrap();
+        });
+
+        let (mut conn, first) = Connection::connect(addr).unwrap();
+        let FirstReply::AuthRequired { token } = first else {
+            panic!("expected AuthRequired")
+        };
+        match conn.send_signature(&key, &token).unwrap() {
+            SignatureReply::KeyNotTrusted { token } => assert_eq!(token, vec![5u8; 20]),
+            other => panic!("expected KeyNotTrusted, got {other:?}"),
+        }
     }
 }
