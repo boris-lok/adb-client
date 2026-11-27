@@ -55,6 +55,27 @@ pub struct DeviceInfo {
     pub banner: String,
 }
 
+impl DeviceInfo {
+    /// The features the device advertises, from the `features=a,b,c` property
+    /// of its banner (`device::key=value;key=value;features=...`).
+    ///
+    /// Returns an empty list if the banner has no `features` property.
+    pub fn features(&self) -> Vec<&str> {
+        self.banner
+            .strip_prefix("device::")
+            .unwrap_or(&self.banner)
+            .split(';')
+            .find_map(|property| property.strip_prefix("features="))
+            .map(|list| list.split(',').filter(|f| !f.is_empty()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether the device advertises `feature` (for example `"shell_v2"`).
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.features().contains(&feature)
+    }
+}
+
 /// A TCP connection to `adbd` that has sent `CNXN` but is not necessarily
 /// authenticated yet.
 #[derive(Debug)]

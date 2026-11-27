@@ -12,5 +12,8 @@ pub mod connection;
 /// The ADB wire message and its framing.
 pub mod message;
 
+/// The `shell_v2` protocol: separate stdout/stderr and an exit code.
+pub mod shell_v2;
+
 /// Stream to services such as `sync` and `shell`.
 pub mod stream;
