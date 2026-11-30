@@ -42,6 +42,45 @@ pub enum SignatureReply {
     KeyNotTrusted { token: Vec<u8> },
 }
 
+/// Timeouts for connecting and for the handshake.
+///
+/// Every duration must be non-zero (the operating system rejects a zero
+/// timeout). The defaults suit a phone on the same network.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ConnectOptions {
+    /// How long to wait for the TCP connection to be established. If the host
+    /// name resolves to several addresses, each gets this long.
+    pub connect_timeout: Duration,
+
+    /// How long the device may stay silent during the handshake (after our
+    /// `CNXN` and after our signature). Does not apply to the wait for the
+    /// user to tap Allow; see `approval_timeout`.
+    pub handshake_timeout: Duration,
+
+    /// How long to wait for the user to tap Allow when the key is new.
+    pub approval_timeout: Duration,
+
+    /// Read/write timeout once online, or `None` to wait forever (the default).
+    ///
+    /// A command such as `sleep 30` is silent for 30 seconds, so a limit here
+    /// would break it. If you set one, treat [`io::ErrorKind::TimedOut`] as
+    /// fatal for the connection: a message cut off half-way cannot be resumed.
+    pub io_timeout: Option<Duration>,
+}
+
+impl Default for ConnectOptions {
+    /// 10 s to connect, 10 s per handshake step, 60 s for the user to approve,
+    /// and no limit once online.
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(10),
+            approval_timeout: Duration::from_secs(60),
+            io_timeout: None,
+        }
+    }
+}
+
 /// What the device told us about itself in its `CNXN` banner.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct DeviceInfo {
@@ -87,39 +126,65 @@ pub struct Connection {
 
     /// Next local stream id to hand out. Id 0 is reserved ("unknown").
     next_stream_id: u32,
+
+    /// The timeouts this connection was opened with.
+    options: ConnectOptions,
 }
 
 impl Connection {
     /// Connect to `adbd` (usually port 5555), send `CNXN` and read the first
-    /// reply.
+    /// reply, using the default [`ConnectOptions`].
+    ///
+    /// # Errors
+    /// See [`Connection::connect_with`].
+    pub fn connect(addr: impl ToSocketAddrs) -> io::Result<(Self, FirstReply)> {
+        Self::connect_with(addr, &ConnectOptions::default())
+    }
+
+    /// Like [`Connection::connect`], with explicit timeouts.
     ///
     /// Returns the connection together with the reply, because what happens
     /// next depends on it: [`FirstReply::AuthRequired`] means we must sign the
     /// token; [`FirstReply::Online`] means we can open streams.
     ///
     /// # Errors
-    /// Any I/O error from connecting, writing or reading, and
-    /// [`io::ErrorKind::InvalidData`] if the device answers with something
-    /// other than `AUTH` or `CNXN`.
-    pub fn connect(addr: impl ToSocketAddrs) -> io::Result<(Self, FirstReply)> {
-        let mut stream = TcpStream::connect(addr)?;
+    /// * [`io::ErrorKind::TimedOut`] if connecting takes longer than
+    ///   `options.connect_timeout`, or the device does not answer our `CNXN`
+    ///   within `options.handshake_timeout`.
+    /// * [`io::ErrorKind::InvalidData`] if the device answers with something
+    ///   other than `AUTH` or `CNXN`.
+    /// * Any other I/O error from connecting, writing or reading.
+    pub fn connect_with(
+        addr: impl ToSocketAddrs,
+        options: &ConnectOptions,
+    ) -> io::Result<(Self, FirstReply)> {
+        let stream = connect_stream(&addr, options.connect_timeout)?;
         // adb sends many small messages; do not let Nagle's algorithm delay them.
         stream.set_nodelay(true)?;
+        // Until we are online the device must answer promptly.
+        stream.set_read_timeout(Some(options.handshake_timeout))?;
+        stream.set_write_timeout(Some(options.handshake_timeout))?;
 
-        // arg0 = our protocol version, arg1 = the largest payload we accept.
-        Message::new(CNXN, VERSION, MAX_PAYLOAD, HOST_BANNER.to_vec()).write_to(&mut stream)?;
-
-        let reply = Message::read_from(&mut stream, HANDSHAKE_MAX_PAYLOAD)?;
         let mut conn = Self {
             stream,
             device: None,
             next_stream_id: 1,
+            options: *options,
         };
+
+        // arg0 = our protocol version, arg1 = the largest payload we accept.
+        Message::new(CNXN, VERSION, MAX_PAYLOAD, HOST_BANNER.to_vec())
+            .write_to(&mut conn.stream)
+            .map_err(|e| timed_out(e, "sending CNXN timed out."))?;
+
+        let reply = Message::read_from(&mut conn.stream, HANDSHAKE_MAX_PAYLOAD)
+            .map_err(|e| timed_out(e, "the device did not answer CNXN in time."))?;
+
         let first = match reply.command {
             AUTH => FirstReply::AuthRequired {
                 token: expect_token(reply)?,
             },
-            CNXN => FirstReply::Online(conn.go_online(&reply)),
+            CNXN => FirstReply::Online(conn.go_online(&reply)?),
             other => return Err(unexpected(other)),
         };
         Ok((conn, first))
@@ -131,7 +196,7 @@ impl Connection {
 
         let reply = Message::read_from(&mut self.stream, HANDSHAKE_MAX_PAYLOAD)?;
         match reply.command {
-            CNXN => Ok(SignatureReply::Online(self.go_online(&reply))),
+            CNXN => Ok(SignatureReply::Online(self.go_online(&reply)?)),
             AUTH => Ok(SignatureReply::KeyNotTrusted {
                 token: expect_token(reply)?,
             }),
@@ -167,10 +232,11 @@ impl Connection {
 
         self.stream.set_read_timeout(Some(approval_timeout))?;
         let reply = Message::read_from(&mut self.stream, HANDSHAKE_MAX_PAYLOAD);
-        self.stream.set_read_timeout(None)?;
+        self.stream
+            .set_read_timeout(Some(self.options.handshake_timeout))?;
 
         match reply {
-            Ok(m) if m.command == CNXN => Ok(self.go_online(&m)),
+            Ok(m) if m.command == CNXN => Ok(self.go_online(&m)?),
             Ok(m) => Err(unexpected(m.command)),
             // The OS reports an expired read timeout as WouldBlock or TimedOut.
             Err(e)
@@ -193,6 +259,17 @@ impl Connection {
         self.device.as_ref()
     }
 
+    /// Change the read/write timeout of an online connection; `None` waits
+    /// forever. See [`ConnectOptions::io_timeout`] for the caveat.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] if the duration is zero.
+    pub fn set_io_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.options.io_timeout = timeout;
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)
+    }
+
     /// Hand out a fresh local stream id (never 0, never reused in practice).
     pub(crate) fn allocate_stream_id(&mut self) -> u32 {
         let id = self.next_stream_id;
@@ -204,6 +281,7 @@ impl Connection {
     /// [`MAX_PAYLOAD`], the limit we announced in our `CNXN`.
     pub(crate) fn read_message(&mut self) -> io::Result<Message> {
         Message::read_from(&mut self.stream, MAX_PAYLOAD)
+            .map_err(|e| timed_out(e, "timed out waiting for the device."))
     }
 
     /// Fail with `NotConnected` unless the handshake has finished.
@@ -217,11 +295,45 @@ impl Connection {
     }
 
     /// Record the device's `CNXN` and return its parsed info.
-    fn go_online(&mut self, cnxn: &Message) -> DeviceInfo {
+    fn go_online(&mut self, cnxn: &Message) -> io::Result<DeviceInfo> {
         let info = parse_cnxn(cnxn);
         self.device = Some(info.clone());
-        info
+        self.set_io_timeout(self.options.io_timeout)?;
+        Ok(info)
     }
+}
+
+/// Build the error for a command we did not expect at this point.
+pub(crate) fn unexpected(command: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("unexpected reply {command:#x}"),
+    )
+}
+
+/// Open a TCP connection, trying each resolved address in turn, each with its
+/// own `timeout`. Returns the last error if none works.
+///
+/// # Errors
+/// * [`io::ErrorKind::TimedOut`] if the last address timed out.
+/// * [`io::ErrorKind::InvalidInput`] if the name resolves to no address.
+/// * Any other connect error (for example `ConnectionRefused`).
+fn connect_stream(addr: &impl ToSocketAddrs, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last_error = None;
+
+    for candidate in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&candidate, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_error = Some(e),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the address did not resolve to anything",
+        )
+    }))
 }
 
 /// Check that an `AUTH` message from the device is a token (`arg0` = 1) and
@@ -236,12 +348,18 @@ fn expect_token(m: Message) -> io::Result<Vec<u8>> {
     Ok(m.data)
 }
 
-/// Build the error for a command we did not expect at this point.
-pub(crate) fn unexpected(command: u32) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("unexpected reply {command:#x}"),
-    )
+/// Turn an expired socket timeout into [`io::ErrorKind::TimedOut`] with the
+/// message `what`; any other error is returned unchanged.
+///
+/// Operating systems disagree about how an expired timeout looks: `WouldBlock`
+/// on Linux and macOS, `TimedOut` on Windows.
+fn timed_out(e: io::Error, what: &str) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            io::Error::new(io::ErrorKind::TimedOut, what)
+        }
+        _ => e,
+    }
 }
 
 /// Read the device's `CNXN`: `arg0` = version, `arg1` = its max payload,
